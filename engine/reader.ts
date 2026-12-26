@@ -144,9 +144,26 @@ export async function readRendered(base: URL, opts: { rewriteLinks?: boolean; ti
   })
 }
 
+// <pre> blocks are fenced. Their text is set aside while the other rules run, so spaces, line breaks and markup-like text survive.
+const PRE = /<pre(?=[\s/>])[^>]*>([\s\S]*?)<\/pre\s*>/gi
+const PRE_MARK = /\u0000(\d+)\u0000/g
+const CODE_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }
+/** One pass, so that "&amp;lt;" in code reads "&lt;". */
+const unescapeCode = (s: string) => s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (_, n: string) =>
+  n[0] === "#" ? String.fromCodePoint(Math.min(n[1].toLowerCase() === "x" ? parseInt(n.slice(2), 16) : +n.slice(1), 0x10ffff)) : CODE_ENTITIES[n.toLowerCase()])
+/** The fenced block for the inner HTML of one <pre>, or "" when it holds no text. */
+function fence(inner: string): string {
+  // HTML drops a line break right after <pre>; the closing fence supplies the last one.
+  const text = inner.replace(/\r\n?/g, "\n").replace(/^\n/, "").replace(/<br\b[^>]*>/gi, "\n").replace(/<\/?[a-z][^>]*>/gi, "")
+  const code = unescapeCode(text).replace(/\n$/, "")
+  if (!code.trim()) return ""
+  const ticks = "`".repeat((code.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length + 1), 3))
+  return `${ticks}\n${code}\n${ticks}`
+}
+
 // Crude HTML -> markdown for agents. Good enough for articles and result lists.
 export function toMarkdown(html: string): string {
-  let s = html.replace(/<head[\s\S]*?<\/head>/gi, "").replace(/<!--[\s\S]*?-->/g, "")
+  let s = html.replace(/\u0000/g, "").replace(/<head[\s\S]*?<\/head>/gi, "").replace(/<!--[\s\S]*?-->/g, "")
   if (/<table[\s>]/i.test(s)) {
     // Let the HTML tokenizer handle omitted cell and row end tags.
     const tables: number[] = []
@@ -157,9 +174,11 @@ export function toMarkdown(html: string): string {
       .transform(s)
       .replace(/(<\/t[dh]>)\s+(?=<t[dh]\b[^>]*> \| )/gi, "$1")
   }
+  const blocks: string[] = []
+  s = s.replace(PRE, (_, inner) => { const block = fence(inner); return block ? "\n\u0000" + (blocks.push(block) - 1) + "\u0000\n" : "\n" })
   s = s.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t) => "\n\n" + "#".repeat(+n) + " " + t.replace(/<[^>]+>/g, "").trim() + "\n\n")
   s = s.replace(/<a [^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_, h, t) => { const x = t.replace(/<[^>]+>/g, "").trim(); return x ? `[${x}](${h})` : "" })
   s = s.replace(/<li[^>]*>/gi, "\n- ").replace(/<(p|div|section|article|tr|br|ul|ol|table|blockquote|pre)[^>]*>/gi, "\n").replace(/<\/(p|div|section|article|tr|ul|ol|table|blockquote|pre)>/gi, "\n")
   s = s.replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-  return s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim()
+  return s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().replace(PRE_MARK, (_, i) => blocks[+i])
 }
